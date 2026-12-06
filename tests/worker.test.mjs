@@ -485,7 +485,7 @@ test('existing read grants cannot export authentication or escalate through refr
 test('explicit session consent exports only SESSION without fetching or parsing HTML', async () => {
   const { response } = await authorize({ scope: 'scombz:read scombz:session' });
   const consent = await response.text();
-  assert.ok(consent.includes('SESSION CookieをChatGPTへ渡す権限'));
+  assert.ok(consent.includes('SESSION Cookieを接続先のAIクライアントへ渡す権限'));
   assert.ok(consent.includes('読み取り専用には制限できません'));
   const code = await codeForClient({ scope: 'scombz:read scombz:session' });
   const tokens = await (await form('/oauth/token', code)).json();
@@ -785,4 +785,114 @@ test('write removal migration deletes drafts and preserves read/session grants',
       .first(),
     null,
   );
+});
+
+test('Gemini DCR supports Google callbacks, confidential clients and optional resource', async () => {
+  const redirect = 'https://oauth-redirect.googleusercontent.com/r/scombz-connector';
+  for (const host of [
+    'oauth-redirect.googleusercontent.com',
+    'oauth-redirect-sandbox.googleusercontent.com',
+    'oauth-redirect-test.googleusercontent.com',
+  ]) {
+    for (const path of ['r', 'a']) {
+      assert.equal(
+        (await post('/oauth/register', {
+          redirect_uris: [`https://${host}/${path}/scombz-connector`],
+          token_endpoint_auth_method: 'none',
+        })).status,
+        201,
+      );
+    }
+  }
+  for (const uri of [
+    'https://oauth-redirect.googleusercontent.com.evil.example/r/scombz',
+    'https://oauth-redirect.googleusercontent.com/other/scombz',
+    'http://oauth-redirect.googleusercontent.com/r/scombz',
+    'https://oauth-redirect.googleusercontent.com/r/scombz#fragment',
+    'https://oauth-redirect.googleusercontent.com/r/scombz?next=https://evil.example',
+    'https://oauth-redirect.googleusercontent.com:444/r/scombz',
+  ]) {
+    assert.equal((await post('/oauth/register', { redirect_uris: [uri] })).status, 400);
+  }
+  for (const method of ['none', 'client_secret_post', 'client_secret_basic']) {
+    const registration = await post('/oauth/register', {
+      client_name: 'Gemini',
+      redirect_uris: [redirect],
+      token_endpoint_auth_method: method,
+    });
+    assert.equal(registration.status, 201);
+    const reg = await registration.json();
+    assert.equal(reg.token_endpoint_auth_method, method);
+    const verifier = random();
+    const params = {
+      client_id: reg.client_id,
+      redirect_uri: redirect,
+      response_type: 'code',
+      code_challenge_method: 'S256',
+      code_challenge: await digest(verifier),
+      state: 'gemini-state',
+    };
+    for (const invalid of [
+      { resource: 'https://other.example/mcp' },
+      { redirect_uri: redirect + '-other' },
+      { code_challenge_method: 'plain' },
+    ]) {
+      assert.equal(
+        (await req('/oauth/authorize?' + new URLSearchParams({ ...params, ...invalid }))).status,
+        400,
+      );
+    }
+    const consent = await req('/oauth/authorize?' + new URLSearchParams(params));
+    assert.equal(consent.status, 200);
+    assert.equal(
+      consent.headers.get('content-security-policy').split('form-action ')[1],
+      "'self' https://oauth-redirect.googleusercontent.com",
+    );
+    const ticket = (await consent.text()).match(/name="ticket" value="([^"]+)"/)[1];
+    const approved = await form('/oauth/approve', {
+      ticket,
+      admin_token: bindings.ADMIN_TOKEN,
+    }, { Origin: origin });
+    assert.equal(approved.status, 303);
+    const callback = new URL(approved.headers.get('location'));
+    assert.equal(callback.origin + callback.pathname, redirect);
+    assert.equal(callback.searchParams.get('state'), 'gemini-state');
+    const data = {
+      grant_type: 'authorization_code',
+      code: callback.searchParams.get('code'),
+      redirect_uri: redirect,
+      code_verifier: verifier,
+    };
+    const credentials = method === 'client_secret_basic' ? {} : { client_id: reg.client_id };
+    if (method === 'client_secret_post') credentials.client_secret = reg.client_secret;
+    const headers = method === 'client_secret_basic'
+      ? { Authorization: 'Basic ' + btoa(reg.client_id + ':' + reg.client_secret) }
+      : {};
+    if (method !== 'none') {
+      assert.equal(
+        (await form('/oauth/token', { ...data, client_id: reg.client_id, client_secret: 'wrong' })).status,
+        401,
+      );
+      assert.equal(
+        (await form('/oauth/token', { ...data, client_id: reg.client_id })).status,
+        401,
+      );
+    }
+    assert.equal(
+      (await form('/oauth/token', { ...data, ...credentials, resource: 'https://other.example/mcp' }, headers)).status,
+      400,
+    );
+    const exchanged = await form('/oauth/token', { ...data, ...credentials }, headers);
+    assert.equal(exchanged.status, 200);
+    const tokens = await exchanged.json();
+    assert.equal(tokens.scope, 'scombz:read');
+    assert.equal((await form('/oauth/token', { ...data, ...credentials }, headers)).status, 400);
+    const refreshed = await form('/oauth/token', {
+      grant_type: 'refresh_token',
+      refresh_token: tokens.refresh_token,
+      ...credentials,
+    }, headers);
+    assert.equal(refreshed.status, 200);
+    assert.notEqual((await refreshed.json()).refresh_token, tokens.refresh_token);
+  }
 });

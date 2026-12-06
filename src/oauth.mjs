@@ -65,6 +65,29 @@ export async function admin(request, env) {
     ))
   );
 }
+function googleRedirect(value) {
+  try {
+    const u = new URL(value);
+    return (
+      u.protocol === 'https:' &&
+      !u.port &&
+      !u.username &&
+      !u.password &&
+      !u.hash &&
+      [
+        'oauth-redirect.googleusercontent.com',
+        'oauth-redirect-sandbox.googleusercontent.com',
+        'oauth-redirect-test.googleusercontent.com',
+      ].includes(u.hostname) &&
+      /^\/(r|a)\/[A-Za-z0-9._~-]+$/.test(u.pathname) &&
+      !u.search
+    );
+  } catch {
+    return false;
+  }
+}
+const googleClient = (registration) =>
+  registration.redirect_uris.length > 0 && registration.redirect_uris.every(googleRedirect);
 function validRedirect(value) {
   try {
     const u = new URL(value);
@@ -72,7 +95,8 @@ function validRedirect(value) {
       !u.hash &&
       !u.username &&
       !u.password &&
-      ((u.protocol === 'https:' &&
+      (googleRedirect(value) ||
+        (u.protocol === 'https:' &&
         ['chatgpt.com', 'chat.openai.com'].includes(u.hostname) &&
         !u.port) ||
         (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)))
@@ -177,7 +201,7 @@ export async function oauth(request, env, origin) {
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
       code_challenge_methods_supported: ['S256'],
-      token_endpoint_auth_methods_supported: ['none'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
       scopes_supported: supportedScopes,
     });
   if (!path.startsWith('/oauth/')) return null;
@@ -200,21 +224,33 @@ export async function oauth(request, env, origin) {
     )
       return oauthError(
         'invalid_redirect_uri',
-        'ChatGPTまたはローカルMCPクライアントのリダイレクトURLが必要です。',
+        'ChatGPT、GeminiまたはローカルMCPクライアントのリダイレクトURLが必要です。',
       );
-    if (data.token_endpoint_auth_method && data.token_endpoint_auth_method !== 'none')
-      return oauthError('invalid_client_metadata', 'public client (none) を使用してください。');
     const redirectUris = [...new Set(data.redirect_uris)],
       name = String(data.client_name ?? 'MCP client').slice(0, 80);
-    // Signed client metadata avoids unauthenticated registration writes to D1.
-    const clientId = await sign(env, { kind: 'client', redirect_uris: redirectUris, name });
+    const google = redirectUris.every(googleRedirect);
+    const method = data.token_endpoint_auth_method ?? (google ? 'client_secret_basic' : 'none');
+    if (
+      !['none', 'client_secret_post', 'client_secret_basic'].includes(method) ||
+      (!google && method !== 'none')
+    )
+      return oauthError('invalid_client_metadata', 'Unsupported client authentication method.');
+    const secret = method === 'none' ? null : random();
+    // Store only a secret digest in the signed, stateless client identifier.
+    const clientId = await sign(env, {
+      kind: 'client',
+      redirect_uris: redirectUris,
+      name,
+      ...(secret ? { method, secret_hash: await digest(secret) } : {}),
+    });
     return json(
       {
         client_id: clientId,
         client_id_issued_at: now(),
         client_name: name,
         redirect_uris: redirectUris,
-        token_endpoint_auth_method: 'none',
+        token_endpoint_auth_method: method,
+        ...(secret ? { client_secret: secret, client_secret_expires_at: 0 } : {}),
         grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'],
       },
@@ -233,7 +269,7 @@ export async function oauth(request, env, origin) {
       !/^[-\w]{43}$/.test(p.get('code_challenge') ?? '')
     )
       return oauthError('invalid_request', 'S256 PKCEが必要です。');
-    if (p.get('resource') !== resource(origin))
+    if ((p.get('resource') ?? (googleClient(registration) ? resource(origin) : null)) !== resource(origin))
       return oauthError('invalid_target', 'resourceにこのサーバーの /mcp URLを指定してください。');
     const scopes = scopeList(p.get('scope') ?? 'scombz:read');
     if (!scopes.length || scopes.some((x) => !supportedScopes.includes(x)))
@@ -250,7 +286,7 @@ export async function oauth(request, env, origin) {
       state: p.get('state') ?? '',
     });
     return htmlResponse(
-      `<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ScombZへの接続を承認</title><style>body{font:16px system-ui;max-width:560px;margin:60px auto;padding:24px;line-height:1.8}input,button{font:inherit;padding:12px;width:100%;box-sizing:border-box;margin:10px 0}code{overflow-wrap:anywhere}</style><h1>ScombZへの接続を承認</h1><p>${escape(registration.name)} に、あなたの時間割・教材・課題等を読み取る権限を与えます。</p>${scopes.includes('scombz:session') ? '<p><strong>ScombZ WebのSESSION CookieをChatGPTへ渡す権限も許可します。</strong>受け取った側は本人としてScombZへ直接アクセスできます。Cookieには提出・受験などの権限も含まれ、読み取り専用には制限できません。取得・調査にのみ使用し、書き込みには使用しないでください。Cookieを会話の本文・共有ファイル・GitHubに掲載しないでください。</p>' : ''}<p>戻り先: <code>${escape(new URL(p.get('redirect_uri')).origin)}</code></p><p>このWorkerの管理キーを入力してください。ScombZのパスワードは入力しません。</p><form method="post" action="/oauth/approve"><input type="hidden" name="ticket" value="${escape(ticket)}"><input name="admin_token" type="password" autocomplete="off" required aria-label="管理キー"><button>接続を承認</button></form></html>`,
+      `<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ScombZへの接続を承認</title><style>body{font:16px system-ui;max-width:560px;margin:60px auto;padding:24px;line-height:1.8}input,button{font:inherit;padding:12px;width:100%;box-sizing:border-box;margin:10px 0}code{overflow-wrap:anywhere}</style><h1>ScombZへの接続を承認</h1><p>${escape(registration.name)} に、あなたの時間割・教材・課題等を読み取る権限を与えます。</p>${scopes.includes('scombz:session') ? '<p><strong>ScombZ WebのSESSION Cookieを接続先のAIクライアントへ渡す権限も許可します。</strong>受け取った側は本人としてScombZへ直接アクセスできます。Cookieには提出・受験などの権限も含まれ、読み取り専用には制限できません。取得・調査にのみ使用し、書き込みには使用しないでください。Cookieを会話の本文・共有ファイル・GitHubに掲載しないでください。</p>' : ''}<p>戻り先: <code>${escape(new URL(p.get('redirect_uri')).origin)}</code></p><p>このWorkerの管理キーを入力してください。ScombZのパスワードは入力しません。</p><form method="post" action="/oauth/approve"><input type="hidden" name="ticket" value="${escape(ticket)}"><input name="admin_token" type="password" autocomplete="off" required aria-label="管理キー"><button>接続を承認</button></form></html>`,
       p.get('redirect_uri'),
     );
   }
@@ -309,10 +345,34 @@ export async function oauth(request, env, origin) {
     } catch {
       return oauthError('invalid_request', '入力が大きすぎます。');
     }
-    const clientId = form.get('client_id'),
-      audience = form.get('resource');
-    if (!(await client(env, clientId)))
-      return oauthError('invalid_client', 'クライアントを確認できません。');
+    let clientId = form.get('client_id');
+    let suppliedSecret = form.get('client_secret');
+    const authorization = request.headers.get('authorization');
+    let method = suppliedSecret === null ? 'none' : 'client_secret_post';
+    if (authorization !== null) {
+      try {
+        if (clientId !== null || suppliedSecret !== null || !/^Basic [A-Za-z0-9+/=]+$/i.test(authorization))
+          throw new Error('invalid credentials');
+        const credentials = atob(authorization.slice(6));
+        const colon = credentials.indexOf(':');
+        if (colon < 1) throw new Error('invalid credentials');
+        const decode = (value) => decodeURIComponent(value.replaceAll('+', ' '));
+        clientId = decode(credentials.slice(0, colon));
+        suppliedSecret = decode(credentials.slice(colon + 1));
+        method = 'client_secret_basic';
+      } catch {
+        return oauthError('invalid_client', 'クライアントを確認できません。', 401);
+      }
+    }
+    const registration = await client(env, clientId);
+    if (
+      !registration ||
+      (registration.method ?? 'none') !== method ||
+      (method !== 'none' &&
+        (!suppliedSecret || !(await equalSecret(await digest(suppliedSecret), registration.secret_hash))))
+    )
+      return oauthError('invalid_client', 'クライアントを確認できません。', 401);
+    const audience = form.get('resource') ?? (googleClient(registration) ? resource(origin) : null);
     if (audience !== resource(origin))
       return oauthError('invalid_target', 'resourceを確認してください。');
     let grantedScope;
