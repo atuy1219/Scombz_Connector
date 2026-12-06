@@ -6,9 +6,15 @@ import { Miniflare } from 'miniflare';
 import { chromium } from 'playwright';
 import { digest, random } from '../src/crypto.mjs';
 
-test('browser OAuth form preserves Origin, follows the callback, and exchanges its code', async () => {
+for (const google of [false, true]) test(
+  `browser OAuth ${google ? 'Gemini multi-hop' : 'ChatGPT'} preserves Origin and exchanges its code`,
+  async () => {
   const origin = 'https://fixture.workers.dev';
-  const redirect = 'https://chatgpt.com/connector/oauth/browser-fixture';
+  const redirect = google
+    ? 'https://oauth-redirect.googleusercontent.com/r/browser-fixture'
+    : 'https://chatgpt.com/connector/oauth/browser-fixture';
+  const finalUrl = google ? 'https://gemini.google.com/apps' : redirect;
+  let callback;
   const bindings = { ADMIN_TOKEN: 'a'.repeat(64), SESSION_ENCRYPTION_KEY: 'b'.repeat(64) };
   let browser, mf;
   try {
@@ -96,7 +102,20 @@ test('browser OAuth form preserves Origin, follows the callback, and exchanges i
           url.pathname === new URL(redirect).pathname
         ) {
           assert.equal(request.method, 'GET', 'admin key must not be POSTed to the callback');
-          response = new Response('<h1>OAuth callback</h1>', {
+          callback = url;
+          if (google) {
+            assert.equal(request.headers['Referer'] ?? request.headers['referer'], undefined);
+            response = new Response(null, {
+              status: 303,
+              headers: { Location: finalUrl },
+            });
+          } else {
+            response = new Response('<h1>OAuth callback</h1>', {
+              headers: { 'Content-Type': 'text/html' },
+            });
+          }
+        } else if (google && url.href === finalUrl) {
+          response = new Response('<h1>Gemini connected</h1>', {
             headers: { 'Content-Type': 'text/html' },
           });
         } else {
@@ -119,14 +138,14 @@ test('browser OAuth form preserves Origin, follows the callback, and exchanges i
     await Promise.all([
       page.waitForURL(
         (url) =>
-          url.origin === new URL(redirect).origin && url.pathname === new URL(redirect).pathname,
+          url.origin === new URL(finalUrl).origin && url.pathname === new URL(finalUrl).pathname,
       ),
       page.getByRole('button', { name: '接続を承認' }).click(),
     ]);
     assert.deepEqual(approvals, [origin]);
     assert.deepEqual(consoleErrors, []);
     assert.deepEqual(networkErrors, []);
-    const callback = new URL(page.url());
+    assert.ok(callback);
     assert.equal(callback.searchParams.get('state'), 'browser-state');
     assert.ok(callback.searchParams.get('code'));
     const token = await mf.dispatchFetch(origin + '/oauth/token', {
