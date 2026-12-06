@@ -485,7 +485,7 @@ test('existing read grants cannot export authentication or escalate through refr
 test('explicit session consent exports only SESSION without fetching or parsing HTML', async () => {
   const { response } = await authorize({ scope: 'scombz:read scombz:session' });
   const consent = await response.text();
-  assert.ok(consent.includes('SESSION CookieをChatGPTへ渡す権限'));
+  assert.ok(consent.includes('SESSION Cookieを接続先のAIクライアントへ渡す権限'));
   assert.ok(consent.includes('読み取り専用には制限できません'));
   const code = await codeForClient({ scope: 'scombz:read scombz:session' });
   const tokens = await (await form('/oauth/token', code)).json();
