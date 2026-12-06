@@ -853,8 +853,13 @@ test('Gemini DCR supports Google callbacks, confidential clients and optional re
       ticket,
       admin_token: bindings.ADMIN_TOKEN,
     }, { Origin: origin });
-    assert.equal(approved.status, 303);
-    const callback = new URL(approved.headers.get('location'));
+    assert.equal(approved.status, 200);
+    assert.equal(approved.headers.get('referrer-policy'), 'no-referrer');
+    const approvedHtml = await approved.text();
+    assert.ok(approvedHtml.includes('http-equiv="refresh"'));
+    const callback = new URL(
+      approvedHtml.match(/id="oauth-continue" href="([^"]+)"/)[1].replaceAll('&amp;', '&'),
+    );
     assert.equal(callback.origin + callback.pathname, redirect);
     assert.equal(callback.searchParams.get('state'), 'gemini-state');
     const data = {
