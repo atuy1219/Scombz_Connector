@@ -329,6 +329,17 @@ export async function oauth(request, env, origin) {
     const target = new URL(ticket.redirect_uri);
     target.searchParams.set('code', code);
     if (ticket.state) target.searchParams.set('state', ticket.state);
+    // Google may redirect again to a Gemini origin. A form submission's CSP
+    // form-action can block that later hop in Chromium. Finish the POST with
+    // a new document and navigate from it instead of extending the form chain.
+    if (googleRedirect(ticket.redirect_uri)) {
+      const href = escape(target.href);
+      const page = htmlResponse(
+        `<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="0;url=${href}"><title>接続を承認しました</title><style>body{font:16px system-ui;max-width:560px;margin:60px auto;padding:24px;line-height:1.8}</style><h1>接続を承認しました</h1><p>Googleへ戻ります。自動で移動しない場合は下のリンクを押してください。</p><p><a id="oauth-continue" href="${href}" rel="noreferrer">Googleへ戻る</a></p></html>`,
+      );
+      page.headers.set('Referrer-Policy', 'no-referrer');
+      return page;
+    }
     return new Response(null, {
       status: 303,
       headers: {
